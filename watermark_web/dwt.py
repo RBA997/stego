@@ -85,49 +85,6 @@ def extract_bit_from_pair(c1, c2):
 
 
 # Main Watermarking Functions
-def _embed_square(image, message):
-    bits = build_message_packet(message)
-
-    LL, (LH, HL, HH) = pywt.dwt2(image, 'haar')
-
-    flat_lh = LH.flatten()
-
-    total_pairs = len(flat_lh) // 2
-    required_pairs = len(bits) * REDUNDANCY
-
-    if required_pairs > total_pairs:
-        raise ValueError("Message is too large for this image.")
-
-    # Repeat complete packets across the image so cropping at the borders
-    # need not destroy the only copy of the watermark.
-    bits *= total_pairs // required_pairs
-    pair_index = 0
-
-    for bit_char in bits:
-        bit = int(bit_char)
-
-        for _ in range(REDUNDANCY):
-            idx1 = pair_index * 2
-            idx2 = idx1 + 1
-
-            c1 = flat_lh[idx1]
-            c2 = flat_lh[idx2]
-
-            new_c1, new_c2 = embed_bit_in_pair(c1, c2, bit)
-
-            flat_lh[idx1] = new_c1
-            flat_lh[idx2] = new_c2
-
-            pair_index += 1
-
-    LH = flat_lh.reshape(LH.shape)
-
-    watermarked = pywt.idwt2((LL, (LH, HL, HH)), 'haar')
-    watermarked = np.clip(watermarked, 0, 255).astype(np.uint8)
-
-    return watermarked[:image.shape[0], :image.shape[1]]
-
-
 def extract_raw_bits(image, max_bits=None):
     LL, (LH, HL, HH) = pywt.dwt2(image, 'haar')
 
@@ -168,30 +125,68 @@ def _center_square(image):
     return top, left, side
 
 
+ROBUST_PREAMBLE = "10110100100011100101110001101001"
+ROBUST_STRENGTH = 320
+WAVELET_BLOCK = 8
+
+
+def _robust_region(image):
+    # Leave room for the app's eight-pixel translation and quarter rotation.
+    side = max(0, (min(image.shape) - 16) // WAVELET_BLOCK * WAVELET_BLOCK)
+    top = (image.shape[0] - side) // 2
+    left = (image.shape[1] - side) // 2
+    return np.s_[top:top + side, left:left + side]
+
+
 def embed_message_dwt(image, message):
-    # The central square survives the app's fixed-canvas quarter rotation,
-    # including landscape/portrait images whose outside edges are cropped.
-    top, left, side = _center_square(image)
-    if side < 2:
+    """Embed repeated CRC-checked packets in coarse Haar detail coefficients."""
+    packet = ROBUST_PREAMBLE + build_message_packet(message)[len(PREAMBLE):]
+    region = _robust_region(image)
+    square = image[region]
+    capacity = (square.shape[0] // WAVELET_BLOCK) ** 2
+    if len(packet) > capacity:
         raise ValueError("Message is too large for this image.")
+
+    coefficients = pywt.wavedec2(square, "haar", level=3)
+    horizontal, vertical, diagonal = coefficients[1]
+    bits = np.fromiter(packet * (capacity // len(packet)), dtype=np.int8)
+    # A coarse coefficient spans an 8×8 block. Enforcing its sign makes the
+    # packet less sensitive to compression, blurring, and isolated bad pixels.
+    detail = horizontal.copy()
+    values = detail.reshape(-1)[:len(bits)]
+    signs = 2 * bits - 1
+    values[:] = signs * np.maximum(signs * values, ROBUST_STRENGTH)
+    coefficients[1] = (detail, vertical, diagonal)
+
     result = image.copy()
-    result[top:top + side, left:left + side] = _embed_square(
-        image[top:top + side, left:left + side], message)
+    result[region] = np.rint(pywt.waverec2(coefficients, "haar")).clip(0, 255)
     return result
 
 
 def _decode_packet(image):
+    square = image[_robust_region(image)]
+    if square.size:
+        horizontal = pywt.wavedec2(square, "haar", level=3)[1][0]
+        bits = (horizontal.ravel() > 0).astype(np.uint8) + ord("0")
+        message = _find_packet(bits.tobytes().decode("ascii"), ROBUST_PREAMBLE)
+        if message is not None:
+            return message
+
     top, left, side = _center_square(image)
     if side < 2:
         return None
     raw_bits = extract_raw_bits(image[top:top + side, left:left + side])
+    return _find_packet(raw_bits, PREAMBLE)
+
+
+def _find_packet(raw_bits, preamble):
     offset = 0
     while True:
-        start = raw_bits.find(PREAMBLE, offset)
+        start = raw_bits.find(preamble, offset)
         if start == -1:
             return None
         offset = start + 1
-        header = start + len(PREAMBLE)
+        header = start + len(preamble)
         length_bits = raw_bits[header:header + HEADER_SIZE]
         if len(length_bits) != HEADER_SIZE:
             continue
@@ -213,7 +208,7 @@ def _decode_packet(image):
 def extract_message_dwt(image):
     """Blindly recover intact packets and synchronize the app's geometric attacks.
 
-    Supports the app's 90 degree rotation and (+8,+8) pixel translation.
+    Checks the native orientation and reverses the app's geometric transforms.
     No original image, text, session, or attack label is used for recovery.
     CRC rejects corrupted packets rather than returning plausible wrong text.
     Border cropping or insufficient surviving packet copies can still fail.
