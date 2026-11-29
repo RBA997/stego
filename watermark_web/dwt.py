@@ -126,7 +126,7 @@ def _center_square(image):
 
 
 ROBUST_PREAMBLE = "10110100100011100101110001101001"
-ROBUST_STRENGTH = 320
+ROBUST_STRENGTH = 192
 WAVELET_BLOCK = 8
 
 
@@ -163,12 +163,35 @@ def embed_message_dwt(image, message):
     return result
 
 
+def _coefficient_bits(coefficients):
+    return ((coefficients > 0).astype(np.uint8) + ord("0")).tobytes().decode("ascii")
+
+
+def _combine_packet_copies(coefficients):
+    """Combine repeated packets when individual copies contain bit errors."""
+    header_size = len(ROBUST_PREAMBLE) + HEADER_SIZE
+    overhead = header_size + 32
+    scores = coefficients.clip(-ROBUST_STRENGTH, ROBUST_STRENGTH)
+    max_payload = min(65535, scores.size // 2 - overhead)
+    for payload_length in range(0, max_payload + 1, 8):
+        packet_size = overhead + payload_length
+        copies = scores[:scores.size // packet_size * packet_size].reshape(-1, packet_size)
+        header = ROBUST_PREAMBLE + int_to_16bit_binary(payload_length)
+        if _coefficient_bits(copies[:, :header_size].sum(axis=0)) != header:
+            continue
+        message = _find_packet(_coefficient_bits(copies.sum(axis=0)), ROBUST_PREAMBLE)
+        if message is not None:
+            return message
+    return None
+
+
 def _decode_packet(image):
     square = image[_robust_region(image)]
     if square.size:
-        horizontal = pywt.wavedec2(square, "haar", level=3)[1][0]
-        bits = (horizontal.ravel() > 0).astype(np.uint8) + ord("0")
-        message = _find_packet(bits.tobytes().decode("ascii"), ROBUST_PREAMBLE)
+        horizontal = pywt.wavedec2(square, "haar", level=3)[1][0].ravel()
+        message = _find_packet(_coefficient_bits(horizontal), ROBUST_PREAMBLE)
+        if message is None:
+            message = _combine_packet_copies(horizontal)
         if message is not None:
             return message
 
