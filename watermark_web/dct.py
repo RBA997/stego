@@ -1,7 +1,9 @@
 import cv2
 import numpy as np
 
-STRENGTH = 150
+# Keep the coefficient gap large enough for PNG round trips while
+# limiting visible changes within each 8×8 block.
+STRENGTH = 24
 REDUNDANCY = 5
 PREAMBLE = "1010101010101010"
 HEADER_SIZE = 16
@@ -92,7 +94,7 @@ def merge_blocks(blocks, rows, cols, block_size=8):
             ] = blocks[index]
             index += 1
 
-    return np.clip(image, 0, 255).astype(np.uint8)
+    return np.rint(image).clip(0, 255).astype(np.uint8)
 
 
 # DCT Functions
