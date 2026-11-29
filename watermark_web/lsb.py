@@ -1,57 +1,57 @@
-"""RGB least-significant-bit watermarking using the original packet format."""
-
 from PIL import Image
 
-HEADER_BITS = 32
+
+def text_to_bits(text):
+    return ''.join(format(ord(c), '08b') for c in text)
+
+
+def bits_to_text(bits):
+    text = ""
+    for i in range(0, len(bits), 8):
+        byte = bits[i:i+8]
+        if len(byte) == 8:
+            text += chr(int(byte, 2))
+    return text
 
 
 def embed_watermark(image_path, output_path, text):
-    """Embed Latin-1 text in RGB channel order and save a lossless PNG."""
-    try:
-        message = text.encode("latin-1")
-    except UnicodeEncodeError as error:
-        raise ValueError("LSB watermarks support Latin-1 text only.") from error
+    img = Image.open(image_path).convert("RGB")
+    pixels = list(img.getdata())
 
-    bit_length = len(message) * 8
-    with Image.open(image_path) as source:
-        image = source.convert("RGB")
+    bits = text_to_bits(text)
+    payload = format(len(bits), '032b') + bits
 
-    channels = bytearray(image.tobytes())
-    if bit_length >= 1 << HEADER_BITS or HEADER_BITS + bit_length > len(channels):
-        raise ValueError("Watermark is too large for this image.")
+    new_pixels = []
+    i = 0
 
-    packet = bit_length.to_bytes(HEADER_BITS // 8, "big") + message
-    position = 0
-    for byte in packet:
-        for shift in range(7, -1, -1):
-            channels[position] = (channels[position] & 0xFE) | ((byte >> shift) & 1)
-            position += 1
+    for (r, g, b) in pixels:
+        if i < len(payload):
+            r = (r & ~1) | int(payload[i]); i += 1
+        if i < len(payload):
+            g = (g & ~1) | int(payload[i]); i += 1
+        if i < len(payload):
+            b = (b & ~1) | int(payload[i]); i += 1
 
-    Image.frombytes("RGB", image.size, bytes(channels)).save(output_path, format="PNG")
+        new_pixels.append((r, g, b))
+
+    out = Image.new("RGB", img.size)
+    out.putdata(new_pixels)
+    out.save(output_path)
+
     return output_path
 
 
 def extract_watermark(image_path):
-    """Read the original LSB packet, returning empty text for invalid lengths."""
-    with Image.open(image_path) as source:
-        channels = source.convert("RGB").tobytes()
+    img = Image.open(image_path).convert("RGB")
+    pixels = list(img.getdata())
 
-    if len(channels) < HEADER_BITS:
-        return ""
+    bits = ""
+    for (r, g, b) in pixels:
+        bits += str(r & 1)
+        bits += str(g & 1)
+        bits += str(b & 1)
 
-    bit_length = 0
-    for channel in channels[:HEADER_BITS]:
-        bit_length = (bit_length << 1) | (channel & 1)
+    length = int(bits[:32], 2)
+    message_bits = bits[32:32 + length]
 
-    end = HEADER_BITS + bit_length
-    if bit_length % 8 or end > len(channels):
-        return ""
-
-    message = bytearray()
-    for start in range(HEADER_BITS, end, 8):
-        byte = 0
-        for channel in channels[start:start + 8]:
-            byte = (byte << 1) | (channel & 1)
-        message.append(byte)
-
-    return message.decode("latin-1")
+    return bits_to_text(message_bits)
